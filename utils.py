@@ -210,13 +210,13 @@ def parse_emojis(bot, text: str, limit: int = 10) -> tuple[list[str], list[str]]
 # (clear_reactions turns them off). Custom emoji only work in servers the bot is in.
 DEFAULT_REACTIONS = {
     "quotes": [
-        "<:bluebruh:1576617844408324298>",
-        "<:omgblue:1576617842676076646>",
-        "<:lmfoblue:1576617840667136081>",
+        "<:bruhblue:1576632488783118488>",
+        "<:blueomg:1576632486262218822>",
+        "<:bluelmfao:1576632484605726970>",
     ],
     "song": [
-        "<:steamhappy:1576268594810069254>",
-        "<:steambored:1576618273565577237>",
+        "<:steamhappy:1576632045516488855>",
+        "<:steambored:1576632482814500915>",
     ],
 }
 
