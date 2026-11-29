@@ -1,18 +1,47 @@
-"""⭐ Starboard: any message that gets the star reaction is forwarded, no matter how many stars."""
+"""⭐ Starboard: any message that gets the star reaction is forwarded, no matter how many stars.
+
+GIFs, videos and link previews are forwarded as real embeds/players, not bare links:
+  * links in the message are re-posted so Discord unfurls them again (Tenor/Giphy GIFs, YouTube, ...)
+  * attachments are re-uploaded, so videos and images play inline on the board
+"""
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 from typing import Optional
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import GOLD, staff_only, truncate
+from utils import GOLD, URL_RE, staff_only, truncate
 
 log = logging.getLogger(__name__)
+UNFURL_TYPES = {"gifv", "video", "image", "article", "link"}
+
+
+# ------------------------------------------------------------------ pure helpers (unit-tested)
+def media_urls(content: str, embeds) -> list[str]:
+    """Links that Discord should unfurl again on the board (max 5, de-duplicated)."""
+    content = content or ""
+    urls: list[str] = []
+    for raw in URL_RE.findall(content):
+        url = raw.rstrip(".,;:!?)\"'")
+        if f"<{url}>" in content:  # the author suppressed the preview on purpose
+            continue
+        urls.append(url)
+    urls += [e.url for e in embeds if e.url and e.type in UNFURL_TYPES]
+    return list(dict.fromkeys(urls))[:5]
+
+
+def strip_urls(content: str, urls: list[str]) -> str:
+    """Remove re-posted links from the text so they aren't shown twice."""
+    for url in urls:
+        content = content.replace(url, "")
+    return re.sub(r"[ \t]+\n", "\n", content).strip()
 
 
 class Starboard(commands.Cog):
@@ -77,9 +106,10 @@ class Starboard(commands.Cog):
         notes: list[str] = []
         if channel is not None:
             perms = channel.permissions_for(interaction.guild.me)
-            if not (perms.view_channel and perms.send_messages and perms.embed_links):
+            if not (perms.view_channel and perms.send_messages and perms.embed_links and perms.attach_files):
                 await interaction.response.send_message(
-                    f"❌ I need **View Channel, Send Messages and Embed Links** in {channel.mention}.", ephemeral=True
+                    f"❌ I need **View Channel, Send Messages, Embed Links and Attach Files** in {channel.mention}.",
+                    ephemeral=True,
                 )
                 return
             await db.set(gid, "starboard_channel", channel.id)
@@ -187,11 +217,7 @@ class Starboard(commands.Cog):
             if row is not None:
                 # Already forwarded: never remove it, just keep the counter current.
                 if count > 0 and count != row["stars"] and row["board_message_id"]:
-                    try:
-                        board_msg = board.get_partial_message(row["board_message_id"])
-                        await board_msg.edit(content=self._header(c["emoji"], count, source))
-                    except discord.HTTPException:
-                        pass
+                    await self._update_counter(board, row["board_message_id"], c["emoji"], count, source)
                     await self.bot.db.execute(
                         "UPDATE starboard_posts SET stars=? WHERE guild_id=? AND message_id=?",
                         (count, guild.id, message.id),
@@ -199,14 +225,8 @@ class Starboard(commands.Cog):
                 return
             if count < c["threshold"]:
                 return
-            try:
-                sent = await board.send(
-                    content=self._header(c["emoji"], count, source),
-                    embed=self._embed(message),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                log.warning("Could not post to starboard channel %s in guild %s", board.id, guild.id)
+            sent = await self._forward(guild, board, source, message, c["emoji"], count)
+            if sent is None:
                 return
             await self.bot.db.execute(
                 "INSERT OR IGNORE INTO starboard_posts (guild_id, message_id, channel_id, board_message_id, stars) "
@@ -214,39 +234,92 @@ class Starboard(commands.Cog):
                 (guild.id, message.id, source.id, sent.id, count),
             )
 
+    # ------------------------------------------------------------ building the board post
     @staticmethod
     def _header(emoji: str, count: int, source) -> str:
         return f"{emoji} **{count}** | {source.mention}"
 
-    @staticmethod
-    def _embed(message: discord.Message) -> discord.Embed:
-        embed = discord.Embed(
-            description=truncate(message.content, 4000) or None,
-            color=GOLD,
-            timestamp=message.created_at,
-        )
+    async def _update_counter(self, board, board_message_id: int, emoji: str, count: int, source) -> None:
+        """Change only the first line (the star counter); keep the links so embeds stay put."""
+        try:
+            board_msg = await board.fetch_message(board_message_id)
+            rest = board_msg.content.split("\n", 1)[1] if "\n" in board_msg.content else ""
+            await board_msg.edit(content=self._header(emoji, count, source) + ("\n" + rest if rest else ""))
+        except discord.HTTPException:
+            pass
+
+    async def _collect_files(self, guild: discord.Guild, message: discord.Message):
+        """Re-upload attachments so videos/images play on the board.
+
+        Returns (files, leftover_links, embed_image_filename). Anything too big for this server's
+        upload limit (or that fails to download) comes back as a link, which Discord unfurls itself.
+        """
+        files: list[discord.File] = []
+        leftovers: list[str] = []
+        embed_image: Optional[str] = None
+        budget = guild.filesize_limit
+        for att in message.attachments[:10]:
+            data: Optional[bytes] = None
+            if att.size <= budget:
+                try:
+                    async with self.bot.session.get(att.url, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+                        if resp.status == 200:
+                            data = await resp.read()
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    data = None
+            if data is None:
+                leftovers.append(att.url)
+                continue
+            budget -= len(data)
+            filename = att.filename
+            is_image = (att.content_type or "").startswith("image/")
+            if embed_image is None and is_image and not att.is_spoiler():
+                ext = re.sub(r"[^a-z0-9]", "", att.filename.rsplit(".", 1)[-1].lower()) if "." in att.filename else "png"
+                filename = f"image.{ext or 'png'}"
+                embed_image = filename  # shown inside the embed, like before
+            files.append(
+                discord.File(io.BytesIO(data), filename=filename, spoiler=att.is_spoiler(), description=att.description)
+            )
+        return files, leftovers, embed_image
+
+    def _embed(self, message: discord.Message, urls: list[str], embed_image: Optional[str]) -> discord.Embed:
+        text = strip_urls(message.content or "", urls)
+        embed = discord.Embed(description=truncate(text, 4000) or None, color=GOLD, timestamp=message.created_at)
         embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
-        image = None
-        extras: list[str] = []
-        for att in message.attachments:
-            if image is None and (att.content_type or "").startswith("image/"):
-                image = att.url
-            else:
-                extras.append(f"[{truncate(att.filename, 40)}]({att.url})")
-        if image is None:
-            for emb in message.embeds:
-                if emb.image and emb.image.url:
-                    image = emb.image.url
-                    break
-                if emb.thumbnail and emb.thumbnail.url:
-                    image = emb.thumbnail.url
-                    break
-        if image:
-            embed.set_image(url=image)
-        if extras:
-            embed.add_field(name="Attachments", value="\n".join(extras[:5]), inline=False)
+        if embed_image:
+            embed.set_image(url=f"attachment://{embed_image}")
         embed.add_field(name="Source", value=f"[Jump to message]({message.jump_url})", inline=False)
         return embed
+
+    async def _forward(self, guild, board, source, message: discord.Message, emoji: str, count: int):
+        urls = media_urls(message.content, message.embeds)
+        files, leftovers, embed_image = await self._collect_files(guild, message)
+        rich = [discord.Embed.from_dict(e.to_dict()) for e in message.embeds if e.type == "rich"][:4]
+        header = self._header(emoji, count, source)
+
+        async def send(with_files: bool):
+            extra = urls + (leftovers if with_files else [a.url for a in message.attachments])
+            content = truncate(header + ("\n" + "\n".join(extra) if extra else ""), 2000)
+            kwargs = {}
+            if with_files and files:
+                kwargs["files"] = files
+            embed = self._embed(message, urls, embed_image if with_files else None)
+            return await board.send(
+                content=content,
+                embeds=[embed, *rich],
+                allowed_mentions=discord.AllowedMentions.none(),
+                **kwargs,
+            )
+
+        try:
+            return await send(True)
+        except discord.HTTPException:
+            log.warning("Starboard upload failed in guild %s, retrying with links only", guild.id)
+        try:
+            return await send(False)
+        except discord.HTTPException:
+            log.warning("Could not post to starboard channel %s in guild %s", board.id, guild.id)
+            return None
 
 
 async def setup(bot: commands.Bot):

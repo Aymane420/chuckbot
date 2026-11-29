@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import GOLD, Paginator, is_staff, paginate_lines, staff_only, truncate
+from utils import GOLD, Paginator, add_reactions, is_staff, paginate_lines, parse_emojis, staff_only, truncate
 
 log = logging.getLogger(__name__)
 LINK_RE = re.compile(r"discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)")
@@ -57,7 +57,6 @@ class Quotes(commands.Cog):
 
     async def _save_message(self, interaction: discord.Interaction, message: discord.Message) -> None:
         gid = interaction.guild_id
-        public = await self.bot.db.get_bool(gid, "quotes_public", True)
         text = message.clean_content.strip()
         image = next((a.url for a in message.attachments if (a.content_type or "").startswith("image/")), None)
         if not text and not image:
@@ -84,13 +83,37 @@ class Quotes(commands.Cog):
                 f"ℹ️ That message is already saved as **#{row['num'] if row else '?'}**.", ephemeral=True
             )
         row = await self.bot.db.fetchone("SELECT * FROM quotes WHERE guild_id=? AND num=?", (gid, num))
-        await interaction.response.send_message(
-            content="💬 Quote saved!", embed=quote_embed(row), ephemeral=not public, allowed_mentions=discord.AllowedMentions.none()
-        )
-        log_ch = await self.bot.db.get_int(gid, "quotes_log_channel")
-        if log_ch and (ch := interaction.guild.get_channel_or_thread(log_ch)) is not None:
+        await self._publish(interaction, row)
+
+    async def _publish(self, interaction: discord.Interaction, row) -> None:
+        """Post a freshly saved quote to the quotes channel and react to it.
+
+        With no quotes channel set, the quote is shown in the channel where it was saved instead.
+        """
+        db, gid = self.bot.db, interaction.guild_id
+        embed = quote_embed(row)
+        reactions: list[str] = await db.get_json(gid, "quotes_reactions", [])
+        no_pings = discord.AllowedMentions.none()
+        channel_id = await db.get_int(gid, "quotes_log_channel")
+        channel = interaction.guild.get_channel_or_thread(channel_id) if channel_id else None
+        if channel is not None:
             try:
-                await ch.send(embed=quote_embed(row), allowed_mentions=discord.AllowedMentions.none())
+                posted = await channel.send(embed=embed, allowed_mentions=no_pings)
+            except discord.HTTPException:
+                posted = None
+            if posted is not None:
+                await interaction.response.send_message(
+                    f"💬 Quote **#{row['num']}** saved → {posted.jump_url}", ephemeral=True
+                )
+                await add_reactions(posted, reactions)
+                return
+        public = await db.get_bool(gid, "quotes_public", True)
+        await interaction.response.send_message(
+            content="💬 Quote saved!", embed=embed, ephemeral=not public, allowed_mentions=no_pings
+        )
+        if public and reactions:
+            try:
+                await add_reactions(await interaction.original_response(), reactions)
             except discord.HTTPException:
                 pass
 
@@ -138,7 +161,6 @@ class Quotes(commands.Cog):
             return await interaction.response.send_message(
                 "❌ Either give a **message_link**, or both **text** and **author**/**author_name**.", ephemeral=True
             )
-        public = await self.bot.db.get_bool(gid, "quotes_public", True)
         num = await self.bot.db.insert_numbered(
             "quotes",
             gid,
@@ -151,9 +173,7 @@ class Quotes(commands.Cog):
             },
         )
         row = await self.bot.db.fetchone("SELECT * FROM quotes WHERE guild_id=? AND num=?", (gid, num))
-        await interaction.response.send_message(
-            content="💬 Quote saved!", embed=quote_embed(row), ephemeral=not public, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await self._publish(interaction, row)
 
     @quote.command(name="random", description="Show a random quote")
     @app_commands.describe(user="Only quotes from this person")
@@ -211,8 +231,10 @@ class Quotes(commands.Cog):
     @app_commands.describe(
         save_role="Only this role (and staff) can save quotes",
         clear_save_role="Let everyone save quotes again",
-        log_channel="Also post every new quote in this channel",
-        clear_log_channel="Stop posting new quotes to a log channel",
+        channel="Channel where every new quote is posted (the bot reacts to it)",
+        clear_channel="Stop posting quotes to a channel (they show where they were saved)",
+        reactions="Emoji the bot adds to each new quote, e.g. <:bluebruh:123> <:omgblue:456>",
+        clear_reactions="Stop adding reactions to quotes",
         public_replies="Show 'quote saved' confirmations to everyone (default) or only to the saver",
     )
     @staff_only()
@@ -221,8 +243,10 @@ class Quotes(commands.Cog):
         interaction: discord.Interaction,
         save_role: Optional[discord.Role] = None,
         clear_save_role: bool = False,
-        log_channel: Optional[discord.TextChannel] = None,
-        clear_log_channel: bool = False,
+        channel: Optional[discord.TextChannel] = None,
+        clear_channel: bool = False,
+        reactions: Optional[str] = None,
+        clear_reactions: bool = False,
         public_replies: Optional[bool] = None,
     ):
         db, gid = self.bot.db, interaction.guild_id
@@ -230,10 +254,29 @@ class Quotes(commands.Cog):
             await db.set(gid, "quotes_save_role", save_role.id)
         if clear_save_role:
             await db.set(gid, "quotes_save_role", None)
-        if log_channel is not None:
-            await db.set(gid, "quotes_log_channel", log_channel.id)
-        if clear_log_channel:
+        notes: list[str] = []
+        if channel is not None:
+            perms = channel.permissions_for(interaction.guild.me)
+            if not (perms.view_channel and perms.send_messages and perms.embed_links and perms.add_reactions):
+                return await interaction.response.send_message(
+                    f"❌ I need **View Channel, Send Messages, Embed Links and Add Reactions** in {channel.mention}.", ephemeral=True
+                )
+            await db.set(gid, "quotes_log_channel", channel.id)
+        if clear_channel:
             await db.set(gid, "quotes_log_channel", None)
+        if reactions is not None:
+            emojis, problems = parse_emojis(self.bot, reactions)
+            if not emojis:
+                return await interaction.response.send_message(
+                    "❌ I couldn't use any of those emoji. " + "; ".join(problems), ephemeral=True
+                )
+            await db.set_json(gid, "quotes_reactions", emojis)
+            notes.append("reactions → " + " ".join(emojis))
+            if problems:
+                notes.append("skipped: " + "; ".join(problems))
+        if clear_reactions:
+            await db.set(gid, "quotes_reactions", None)
+            notes.append("reactions cleared")
         if public_replies is not None:
             await db.set(gid, "quotes_public", public_replies)
         role = await db.get_int(gid, "quotes_save_role")
@@ -241,9 +284,12 @@ class Quotes(commands.Cog):
         public = await db.get_bool(gid, "quotes_public", True)
         e = discord.Embed(title="💬 Quote settings", color=GOLD)
         e.add_field(name="Who can save", value=f"<@&{role}> + staff" if role else "everyone")
-        e.add_field(name="Log channel", value=f"<#{log_ch}>" if log_ch else "none")
+        e.add_field(name="Quotes channel", value=f"<#{log_ch}>" if log_ch else "none (shown where saved)")
+        e.add_field(name="Reactions", value=" ".join(await db.get_json(gid, "quotes_reactions", [])) or "none")
         e.add_field(name="Confirmations", value="public" if public else "only to the saver")
-        await interaction.response.send_message(embed=e, ephemeral=True)
+        await interaction.response.send_message(
+            content=("✅ " + "; ".join(notes)) if notes else None, embed=e, ephemeral=True
+        )
 
 
 async def setup(bot: commands.Bot):

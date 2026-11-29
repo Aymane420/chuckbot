@@ -16,7 +16,6 @@ FEATURE_PREFIXES = {
     "suggestions": "suggestions_",
     "quotes": "quotes_",
     "wishlist": "wishlist_",
-    "freegames": "freegames_",
     "follows": "follows_",
     "steam": "steam_",
     "triggers": "triggers_",
@@ -72,10 +71,6 @@ class ConfigCog(commands.Cog):
             mode = await db.get(gid, f"{key}_mode") or ("channel" if ch else "dm")
             enabled = await db.get_bool(gid, f"{key}_enabled", True)
             lines.append(f"{on(enabled)} **{label}** → {mode}" + (f" ({_ch(g, ch)})" if ch else ""))
-
-        fg_ch = await db.get_int(gid, "freegames_channel")
-        fg_on = await db.get_bool(gid, "freegames_enabled", True) and bool(fg_ch)
-        lines.append(f"{on(fg_on)} **Free game alerts** → {_ch(g, fg_ch)}")
 
         steam_ok = "🟢" if self.bot.steam_key else "⚪ (no STEAM_API_KEY)"
         lines.append(f"{steam_ok} **Steam lookup**")

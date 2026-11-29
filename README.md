@@ -29,7 +29,7 @@ Everything else (`/suggest`, `/wishlist add`, `/quote random`...) is open to mem
 /movie config channel:#movies frequency:Weekly weekday:Friday
 /movie import-file file:<letterboxd.csv>
 /suggestion config channel:#suggestions
-/freegames config channel:#free-games
+/quote config channel:#quotes reactions:<:one:123> <:two:456>   (any emoji; same for /song config reactions:)
 /wishlist config channel:#game-alerts
 /follow config channel:#game-alerts
 ```
@@ -43,13 +43,13 @@ Everything else (`/suggest`, `/wishlist add`, `/quote random`...) is open to mem
 | **Quotes** | right-click message → Apps → *Save as quote*, `/quote add/random/get/search/browse/delete` | `/quote config` (who can save, log channel, public confirmations) |
 | **Suggestions** | `/suggest`, 👍/👎 buttons, `/suggestion view/list/delete` | `/suggestion status` (pending/accepted/rejected/implemented + response), `/suggestion config` |
 | **Wishlist & sales** | `/wishlist add/remove/list` | `/wishlist config` (channel, DM/channel/both, default min discount, region, interval) |
-| **Free games** | `/freegames now` | `/freegames config`, `/freegames platform` |
 | **Release/update alerts** | `/follow add/remove/list` | `/follow config` (channel, delivery, "major update" keywords, interval) |
 | **Steam lookup** | `/steam link/unlink/profile/playing/recent/library` | `/steam config` |
 | **Triggers** | `/trigger list` | `/trigger add/edit/remove/toggle/test/config` |
 | **Link archive** | `/link add/search/browse/random/categories/edit/remove`, right-click → *Archive link(s)* | `/link config` (auto-archive channels, title fetching) |
 | **Aliases** | `/alias run <name>` or `!name` in chat, `/alias list` | `/alias add/edit/remove/config` (prefix on/off/change) |
 | **Overview** | | `/config overview`, `/config manager-role`, `/config reset <feature>` |
+| **Debug / testing** | | `/debug new-day` (fire the Song/Movie post now, as if the schedule hit), `/debug sale` (pretend a wishlisted game went on sale and send the real alert), `/debug status` |
 
 Placeholders in trigger responses and aliases: `{user} {mention} {channel} {server}` (aliases also `{args}`).
 Put ` || ` between several trigger responses to pick one at random.
@@ -58,7 +58,8 @@ Put ` || ` between several trigger responses to pick one at random.
 
 - **Spotify (important):** since Feb 2026, Spotify Development Mode apps can only read playlist items
   for playlists owned/collaborated on by the authorising account, require Premium, and cap at 5 users.
-  To use `/song playlist`, create a Spotify app, run `python scripts/spotify_login.py` once as the
+  To use `/song playlist`, create a Spotify app, add `http://127.0.0.1:8888/callback` as a Redirect URI in its
+  settings, put the client ID/secret in `.env`, run `python scripts/spotify_login.py` once logged in as the
   playlist owner, and put the printed refresh token in `.env`. Without that, use `/song import-file`
   with an [Exportify](https://exportify.net) CSV; it needs no Spotify API access at all.
 - **Starboard** forwards on the *first* star (default threshold 1), never forwards the same message twice,
@@ -66,8 +67,11 @@ Put ` || ` between several trigger responses to pick one at random.
 - **Movie posters/summaries** need a free `TMDB_API_KEY`; without it the movie is still posted (title/year/link).
 - **Steam profile lookups** need a free `STEAM_API_KEY`. Private profiles show only what Steam exposes.
   Wishlist prices, release and update alerts use Steam's keyless store endpoints.
-- **Free games**: Epic (direct feed) + GamerPower (Steam, GOG, itch.io, Ubisoft...). On first start the bot
-  records what is already free and only announces *new* giveaways after that.
+- **Free game alerts** exist in `cogs/freegames.py` but are not loaded. Uncomment `cogs.freegames` in `main.py` to bring them back.
+- **Starboard media**: links are re-posted so GIFs/videos/YouTube unfurl again, and attachments are re-uploaded so
+  videos play on the board (files bigger than the server's upload limit fall back to a link). The bot needs **Attach Files** in the starboard channel.
+- **Reactions**: `/quote config reactions:` and `/song config reactions:` (also `/movie config`) take any emoji, including custom
+  ones from servers the bot is in. Custom emoji look like `<:name:id>`: type `\:name:` in Discord and send it to see the id.
 - **Wishlists are the bot's own lists**, not synced from Steam's wishlist (Steam doesn't offer a reliable API for that).
 - **Scheduler**: posts are claimed before sending so they never double-post; if the bot was offline at post time
   it still posts up to 3 hours late, then skips that period.

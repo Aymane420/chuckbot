@@ -214,6 +214,42 @@ class Wishlist(commands.Cog):
         e.add_field(name="Check every", value=f"{await db.get_int(gid, 'wishlist_interval', 60)} min")
         await interaction.response.send_message(embed=e, ephemeral=True)
 
+    # ------------------------------------------------------------ testing hook (used by /debug sale)
+    async def simulate_sale(self, guild: discord.Guild, appid: int, discount: int, only_user: Optional[int] = None) -> Optional[dict]:
+        """Send the real sale alert for a pretend discount. Returns a summary, or None if nobody wishlisted it."""
+        db = self.bot.db
+        rows = await db.fetchall("SELECT * FROM wishlists WHERE guild_id=? AND appid=?", (guild.id, appid))
+        if not rows:
+            return None
+        try:
+            real = (await steam.app_prices(self.bot.session, [appid], await self.region(guild.id))).get(appid)
+        except steam.SteamError:
+            real = None
+        initial = (real or {}).get("initial") or (real or {}).get("final") or 2999
+        final = round(initial * (100 - discount) / 100)
+        currency = (real or {}).get("currency", "")
+        fmt = lambda cents: f"{cents / 100:.2f} {currency}".strip()
+        fake = {
+            "discount_percent": discount,
+            "initial": initial,
+            "final": final,
+            "initial_formatted": fmt(initial),
+            "final_formatted": fmt(final),
+        }
+        default_min = await db.get_int(guild.id, "wishlist_min_discount", 1)
+        matched = [r["user_id"] for r in rows if is_hit(r, fake, default_min)]
+        recipients = [only_user] if only_user is not None else matched
+        mode, channel_id = await default_mode(db, guild.id, "wishlist")
+        e = discord.Embed(
+            title=f"🧪 TEST: {rows[0]['name']} is on sale!",
+            url=steam.store_url(appid),
+            description=price_text(fake) + "\n*This is a simulated alert from /debug sale.*",
+            color=GREEN,
+        )
+        e.set_image(url=steam.header_image(appid))
+        await notify_users(self.bot, guild, channel_id=channel_id, mode=mode, user_ids=recipients, embed=e)
+        return {"wishlisted": len(rows), "matched": len(matched), "sent": len(recipients), "mode": mode, "name": rows[0]["name"]}
+
     # ------------------------------------------------------------ polling
     @tasks.loop(minutes=5)
     async def poller(self):

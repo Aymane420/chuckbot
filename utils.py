@@ -185,6 +185,39 @@ async def confirm(interaction: discord.Interaction, prompt: str) -> bool:
     return bool(view.value)
 
 
+# ---------------------------------------------------------------- reactions
+def parse_emojis(bot, text: str, limit: int = 10) -> tuple[list[str], list[str]]:
+    """Split a string like '<:a:123> <:b:456> ⭐' into reaction emojis.
+
+    Returns (usable_emojis, problems). Custom emoji must belong to a server the bot is in.
+    """
+    emojis: list[str] = []
+    problems: list[str] = []
+    for token in text.replace(",", " ").split():
+        partial = discord.PartialEmoji.from_str(token)
+        if partial.id is not None:
+            if bot.get_emoji(partial.id) is None:
+                problems.append(f"{token} (I can't see that emoji: I must be in the server that owns it)")
+                continue
+        elif re.search(r"[A-Za-z0-9]", token) and "⃣" not in token:
+            problems.append(f"{token} (not an emoji)")
+            continue
+        emojis.append(str(partial))
+    return emojis[:limit], problems
+
+
+async def add_reactions(message, emojis: Sequence[str]) -> None:
+    """React in order. Never raises; stops quietly if the bot lacks permission."""
+    for emoji in emojis:
+        try:
+            await message.add_reaction(emoji)
+        except discord.Forbidden:
+            log.warning("Missing Add Reactions / Use External Emojis permission for %s", emoji)
+            return
+        except discord.HTTPException:
+            log.warning("Could not add reaction %s", emoji)
+
+
 # ---------------------------------------------------------------- notifications
 async def notify_users(
     bot,

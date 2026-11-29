@@ -24,8 +24,10 @@ from services import spotify as spotify_svc
 from services import tmdb as tmdb_svc
 from utils import (
     Paginator,
+    add_reactions,
     confirm,
     paginate_lines,
+    parse_emojis,
     parse_hhmm,
     staff_only,
     timezone_autocomplete,
@@ -181,6 +183,7 @@ class Rotation(commands.Cog):
             "last_period": await db.get(gid, f"{kind}_last_period"),
             "playlist": await db.get(gid, f"{kind}_playlist"),
             "autosync": await db.get_bool(gid, f"{kind}_autosync", True),
+            "reactions": await db.get_json(gid, f"{kind}_reactions", []),
         }
 
     async def counts(self, gid: int, kind: str) -> tuple[int, int]:
@@ -296,7 +299,7 @@ class Rotation(commands.Cog):
         total, used = await self.counts(guild.id, kind)
         embed = self.build_embed(kind, item, meta, cfg, used + (1 if count else 0), total)
         role = cfg["role"]
-        await target.send(
+        sent = await target.send(
             content=f"<@&{role}>" if role else None,
             embed=embed,
             allowed_mentions=discord.AllowedMentions(roles=True),
@@ -306,6 +309,7 @@ class Rotation(commands.Cog):
                 "UPDATE pool_items SET used=1, times_posted=times_posted+1 WHERE id=?", (item["id"],)
             )
             await self.bot.db.set(guild.id, f"{kind}_last_item", item["id"])
+        await add_reactions(sent, cfg["reactions"])
         return item
 
     async def sync_playlist(self, guild_id: int, playlist: str, user_id: int = 0) -> tuple[int, int]:
@@ -322,7 +326,7 @@ class Rotation(commands.Cog):
         for guild in self.bot.guilds:
             for kind in KINDS:
                 try:
-                    await self._maybe_post(guild, kind)
+                    await self.run_scheduled(guild, kind)
                 except Exception:
                     log.exception("Scheduled %s post failed in guild %s", kind, guild.id)
 
@@ -330,20 +334,30 @@ class Rotation(commands.Cog):
     async def _wait(self):
         await self.bot.wait_until_ready()
 
-    async def _maybe_post(self, guild: discord.Guild, kind: str):
+    async def run_scheduled(self, guild: discord.Guild, kind: str, force: bool = False) -> str:
+        """The exact code path the scheduler uses. force=True pretends the schedule is due right now
+        (ignores on/off, the clock, and the 'already posted today' marker). Returns a status string."""
         cfg = await self.get_cfg(guild.id, kind)
-        if not cfg["enabled"] or not cfg["channel"]:
-            return
-        period = due_period(cfg, datetime.now(ZoneInfo(cfg["tz"])))
-        if period is None or cfg["last_period"] == period:
-            return
-        await self.bot.db.set(guild.id, f"{kind}_last_period", period)  # claim first: never double-post
+        if not cfg["channel"]:
+            return "no channel is set"
+        if not force:
+            if not cfg["enabled"]:
+                return "disabled"
+            period = due_period(cfg, datetime.now(ZoneInfo(cfg["tz"])))
+            if period is None or cfg["last_period"] == period:
+                return "not due"
+            await self.bot.db.set(guild.id, f"{kind}_last_period", period)  # claim first: never double-post
+        note = ""
         if kind == "song" and cfg["playlist"] and cfg["autosync"]:
             try:
                 await self.sync_playlist(guild.id, cfg["playlist"])
             except spotify_svc.SpotifyError as e:
                 log.warning("Playlist auto-sync failed for guild %s: %s", guild.id, e)
-        await self.post_item(guild, kind)
+                note = f" (playlist sync failed: {e})"
+        item = await self.post_item(guild, kind)
+        if item is None:
+            return "the pool is empty, add some first" + note
+        return f"posted #{item['num']} {item['title']}" + note
 
     # ------------------------------------------------------------ slash commands
     def _build_group(self, kind: str) -> app_commands.Group:
@@ -364,6 +378,8 @@ class Rotation(commands.Cog):
             timezone="Timezone name, e.g. Africa/Casablanca",
             ping_role="Role to ping with each post",
             clear_ping="Remove the ping role",
+            reactions="Emoji the bot adds to every post, e.g. <:steamhappy:123> <:steambored:456>",
+            clear_reactions="Stop adding reactions",
             enabled="Turn scheduled posting on or off",
         )
         @app_commands.choices(
@@ -380,6 +396,8 @@ class Rotation(commands.Cog):
             timezone: Optional[str] = None,
             ping_role: Optional[discord.Role] = None,
             clear_ping: bool = False,
+            reactions: Optional[str] = None,
+            clear_reactions: bool = False,
             enabled: Optional[bool] = None,
         ):
             db, gid = cog.bot.db, interaction.guild_id
@@ -418,6 +436,19 @@ class Rotation(commands.Cog):
             if clear_ping:
                 await db.set(gid, f"{kind}_role", None)
                 notes.append("ping cleared")
+            if reactions is not None:
+                emojis, problems = parse_emojis(cog.bot, reactions)
+                if not emojis:
+                    return await interaction.response.send_message(
+                        "❌ I couldn't use any of those emoji. " + "; ".join(problems), ephemeral=True
+                    )
+                await db.set_json(gid, f"{kind}_reactions", emojis)
+                notes.append("reactions → " + " ".join(emojis))
+                if problems:
+                    notes.append("skipped: " + "; ".join(problems))
+            if clear_reactions:
+                await db.set(gid, f"{kind}_reactions", None)
+                notes.append("reactions cleared")
             if enabled is not None:
                 await db.set(gid, f"{kind}_enabled", enabled)
                 notes.append("enabled" if enabled else "disabled")
@@ -437,6 +468,7 @@ class Rotation(commands.Cog):
             e.add_field(name="Schedule", value=when, inline=False)
             e.add_field(name="Ping", value=f"<@&{cfg['role']}>" if cfg["role"] else "none")
             e.add_field(name="Pool", value=f"{total} total • {used} played this cycle")
+            e.add_field(name="Reactions", value=" ".join(cfg["reactions"]) or "none")
             if live:
                 e.add_field(name="Next post", value=f"<t:{int(nxt.timestamp())}:F> (<t:{int(nxt.timestamp())}:R>)", inline=False)
             if kind == "song" and cfg["playlist"]:

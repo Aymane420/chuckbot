@@ -44,7 +44,7 @@ async def test_load_all():
     check("all extensions load", len(bot.extensions) == len(botmain.EXTENSIONS))
 
     top = {c.name: c for c in bot.tree.get_commands()}
-    for name in ["config", "starboard", "song", "movie", "quote", "suggestion", "suggest", "wishlist", "freegames", "follow", "steam", "trigger", "link", "alias"]:
+    for name in ["config", "starboard", "song", "movie", "quote", "suggestion", "suggest", "wishlist", "follow", "steam", "trigger", "link", "alias", "debug"]:
         check(f"/{name} registered", name in top)
     ctx = {c.name for c in bot.tree.get_commands(type=discord.AppCommandType.message)}
     check("context menus registered", {"Save as quote", "Archive link(s)"} <= ctx, str(ctx))
@@ -193,11 +193,156 @@ async def test_ssrf_guard():
     check("SSRF: bad host blocked", not await web.is_public_host("this-host-does-not-exist.invalid"))
 
 
+class FakeMsg:
+    def __init__(self, **kw):
+        self.kw, self.reactions, self.id, self.jump_url = kw, [], 99, "http://jump"
+
+    async def add_reaction(self, emoji):
+        self.reactions.append(emoji)
+
+
+class FakeChannel:
+    id, mention = 111, "<#111>"
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, **kw):
+        m = FakeMsg(**kw)
+        self.sent.append(m)
+        return m
+
+
+class FakeGuild:
+    id, name = 42, "TestGuild"
+
+    def __init__(self, ch):
+        self.ch = ch
+
+    def get_channel_or_thread(self, i):
+        return self.ch if i == self.ch.id else None
+
+    def get_member(self, i):
+        return None
+
+
+class FakeResponse:
+    def __init__(self):
+        self.args = None
+
+    async def send_message(self, *a, **kw):
+        self.args = (a, kw)
+
+
+class FakeInteraction:
+    def __init__(self, guild):
+        self.guild, self.guild_id, self.response = guild, guild.id, FakeResponse()
+        self.original = FakeMsg()
+
+    async def original_response(self):
+        return self.original
+
+
+async def test_new_features():
+    from types import SimpleNamespace
+
+    import utils
+    from cogs import starboard
+    from services import steam as steam_svc
+
+    # ---- emoji parsing
+    class B:
+        def get_emoji(self, i):
+            return object() if i == 1576617844408324298 else None
+
+    emojis, problems = utils.parse_emojis(B(), "<:bluebruh:1576617844408324298> ⭐ hello <:ghost:5>")
+    check("parse_emojis keeps valid custom + unicode", emojis == ["<:bluebruh:1576617844408324298>", "⭐"], str(emojis))
+    check("parse_emojis flags unknown custom + words", len(problems) == 2, str(problems))
+
+    # ---- starboard media helpers
+    gif = [SimpleNamespace(url="https://tenor.com/view/x", type="gifv"), SimpleNamespace(url=None, type="rich")]
+    urls = starboard.media_urls("lol https://tenor.com/view/x", gif)
+    check("starboard: gif link re-posted once", urls == ["https://tenor.com/view/x"], str(urls))
+    check("starboard: link stripped from text", starboard.strip_urls("lol https://tenor.com/view/x", urls) == "lol")
+    check("starboard: suppressed preview respected", starboard.media_urls("<https://a.com/x>", []) == [])
+    check("starboard: video-only message", starboard.media_urls("https://youtu.be/abc", [SimpleNamespace(url="https://youtu.be/abc", type="video")]) == ["https://youtu.be/abc"])
+
+    bot = botmain.Bot()
+    bot.db = Database(Path(tempfile.mkdtemp()) / "n.db")
+    await bot.db.connect()
+    bot.session = aiohttp.ClientSession()
+    for ext in botmain.EXTENSIONS:
+        await bot.load_extension(ext)
+    ch = FakeChannel()
+    guild = FakeGuild(ch)
+    db = bot.db
+    check("free games not loaded", "cogs.freegames" not in bot.extensions)
+
+    # ---- forced scheduled post (song) + reactions
+    rot = bot.get_cog("Rotation")
+    await db.set(42, "song_channel", 111)
+    await db.set_json(42, "song_reactions", ["<:steamhappy:1>", "<:steambored:2>"])
+    await rot.add_items(42, "song", [{"title": "T", "subtitle": "A", "url": None, "meta": {}}], 1)
+    check("scheduled run respects 'disabled'", await rot.run_scheduled(guild, "song") == "disabled")
+    result = await rot.run_scheduled(guild, "song", force=True)
+    check("forced run posts", result.startswith("posted") and len(ch.sent) == 1, result)
+    check("song post gets reactions in order", ch.sent[0].reactions == ["<:steamhappy:1>", "<:steambored:2>"], str(ch.sent[0].reactions))
+    used = (await db.fetchone("SELECT used FROM pool_items WHERE guild_id=42 AND kind='song'"))["used"]
+    check("forced run counts towards the cycle", used == 1)
+    check("forced run, no channel set", await rot.run_scheduled(guild, "movie", force=True) == "no channel is set")
+    await db.set(42, "movie_channel", 111)
+    check("forced run, empty pool", "pool is empty" in await rot.run_scheduled(guild, "movie", force=True))
+
+    # ---- fake sale
+    async def fake_prices(session, appids, cc="us"):
+        return {a: {"initial": 2000, "final": 2000, "currency": "USD", "discount_percent": 0} for a in appids}
+
+    steam_svc.app_prices = fake_prices
+    await db.execute("INSERT INTO wishlists (guild_id,user_id,appid,name,min_discount) VALUES (42,1,440,'TF2',NULL)")
+    await db.execute("INSERT INTO wishlists (guild_id,user_id,appid,name,min_discount) VALUES (42,2,440,'TF2',70)")
+    await db.set(42, "wishlist_channel", 111)
+    await db.set(42, "wishlist_mode", "channel")
+    wl = bot.get_cog("Wishlist")
+    ch.sent.clear()
+    res = await wl.simulate_sale(guild, 440, 50)
+    check("fake sale: rules applied per user", res and res["wishlisted"] == 2 and res["matched"] == 1, str(res))
+    content = ch.sent[-1].kw["content"]
+    check("fake sale: pings only matching user", "<@1>" in content and "<@2>" not in content, content)
+    res = await wl.simulate_sale(guild, 440, 80)
+    check("fake sale: bigger discount reaches both", res["matched"] == 2)
+    ch.sent.clear()
+    res = await wl.simulate_sale(guild, 440, 50, only_user=2)
+    check("fake sale: only_me", res["sent"] == 1 and "<@2>" in ch.sent[-1].kw["content"] and "<@1>" not in ch.sent[-1].kw["content"])
+    check("fake sale: unknown game", await wl.simulate_sale(guild, 999, 50) is None)
+
+    # ---- quotes publish
+    quotes = bot.get_cog("Quotes")
+    await db.insert_numbered("quotes", 42, {"content": "hi", "author_name": "x", "saved_by_name": "y"})
+    row = await db.fetchone("SELECT * FROM quotes WHERE guild_id=42")
+    await db.set(42, "quotes_log_channel", 111)
+    await db.set_json(42, "quotes_reactions", ["<:bluebruh:1>", "<:omgblue:2>", "<:lmfoblue:3>"])
+    ch.sent.clear()
+    inter = FakeInteraction(guild)
+    await quotes._publish(inter, row)
+    check("quote posted to quotes channel", len(ch.sent) == 1 and ch.sent[0].kw["embed"] is not None)
+    check("quote gets 3 reactions in order", ch.sent[0].reactions == ["<:bluebruh:1>", "<:omgblue:2>", "<:lmfoblue:3>"], str(ch.sent[0].reactions))
+    check("saver gets a private confirmation", inter.response.args[1]["ephemeral"] is True)
+    await db.set(42, "quotes_log_channel", None)
+    ch.sent.clear()
+    inter = FakeInteraction(guild)
+    await quotes._publish(inter, row)
+    check("no quotes channel: shown publicly + reacted", inter.response.args[1]["ephemeral"] is False and len(inter.original.reactions) == 3 and not ch.sent)
+
+    await bot.session.close()
+    await bot.db.close()
+
+
 if __name__ == "__main__":
     os.environ.setdefault("SYNC_COMMANDS", "0")
     test_pure()
     asyncio.run(test_ssrf_guard())
     asyncio.run(test_load_all())
+    asyncio.run(test_new_features())
     print()
     if failures:
         print(f"{len(failures)} FAILED: {failures}")

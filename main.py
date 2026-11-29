@@ -23,12 +23,13 @@ EXTENSIONS = [
     "cogs.quotes",
     "cogs.suggestions",
     "cogs.wishlist",
-    "cogs.freegames",
+    # "cogs.freegames",  # free game alerts: unloaded on purpose; uncomment to bring them back
     "cogs.follows",
     "cogs.steam",
     "cogs.triggers",
     "cogs.links",
     "cogs.aliases",
+    "cogs.debug",
 ]
 
 
