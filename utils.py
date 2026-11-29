@@ -206,16 +206,45 @@ def parse_emojis(bot, text: str, limit: int = 10) -> tuple[list[str], list[str]]
     return emojis[:limit], problems
 
 
-async def add_reactions(message, emojis: Sequence[str]) -> None:
-    """React in order. Never raises; stops quietly if the bot lacks permission."""
+# Used until staff change them with /quote config reactions: or /song config reactions:
+# (clear_reactions turns them off). Custom emoji only work in servers the bot is in.
+DEFAULT_REACTIONS = {
+    "quotes": [
+        "<:bluebruh:1576617844408324298>",
+        "<:omgblue:1576617842676076646>",
+        "<:lmfoblue:1576617840667136081>",
+    ],
+    "song": [
+        "<:steamhappy:1576268594810069254>",
+        "<:steambored:1576618273565577237>",
+    ],
+}
+
+
+async def get_reactions(db, guild_id: int, feature: str) -> list[str]:
+    """Saved reactions for a feature, or its built-in defaults if never changed."""
+    saved = await db.get_json(guild_id, f"{feature}_reactions", None)
+    return list(DEFAULT_REACTIONS.get(feature, [])) if saved is None else saved
+
+
+async def add_reactions(message, emojis: Sequence[str]) -> Optional[str]:
+    """React in order. Never raises. Returns a human-readable problem, or None if all went well."""
     for emoji in emojis:
         try:
             await message.add_reaction(emoji)
         except discord.Forbidden:
             log.warning("Missing Add Reactions / Use External Emojis permission for %s", emoji)
-            return
-        except discord.HTTPException:
-            log.warning("Could not add reaction %s", emoji)
+            return (
+                "I'm missing a permission in that channel: I need **Add Reactions**, and "
+                "**Use External Emojis** if the emoji come from another server."
+            )
+        except discord.NotFound:
+            log.warning("Reaction %s not found", emoji)
+            return f"Discord says {emoji} doesn't exist for me. I have to be in the server that owns that emoji."
+        except discord.HTTPException as exc:
+            log.warning("Could not add reaction %s: %s", emoji, exc)
+            return f"I couldn't add {emoji}: {exc.text or exc.status}"
+    return None
 
 
 # ---------------------------------------------------------------- notifications

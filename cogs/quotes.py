@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import GOLD, Paginator, add_reactions, is_staff, paginate_lines, parse_emojis, staff_only, truncate
+from utils import GOLD, Paginator, add_reactions, get_reactions, is_staff, paginate_lines, parse_emojis, staff_only, truncate
 
 log = logging.getLogger(__name__)
 LINK_RE = re.compile(r"discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)")
@@ -92,7 +92,7 @@ class Quotes(commands.Cog):
         """
         db, gid = self.bot.db, interaction.guild_id
         embed = quote_embed(row)
-        reactions: list[str] = await db.get_json(gid, "quotes_reactions", [])
+        reactions = await get_reactions(db, gid, "quotes")
         no_pings = discord.AllowedMentions.none()
         channel_id = await db.get_int(gid, "quotes_log_channel")
         channel = interaction.guild.get_channel_or_thread(channel_id) if channel_id else None
@@ -105,7 +105,9 @@ class Quotes(commands.Cog):
                 await interaction.response.send_message(
                     f"💬 Quote **#{row['num']}** saved → {posted.jump_url}", ephemeral=True
                 )
-                await add_reactions(posted, reactions)
+                problem = await add_reactions(posted, reactions)
+                if problem:
+                    await interaction.followup.send(f"⚠️ Quote saved, but no reactions: {problem}", ephemeral=True)
                 return
         public = await db.get_bool(gid, "quotes_public", True)
         await interaction.response.send_message(
@@ -113,9 +115,11 @@ class Quotes(commands.Cog):
         )
         if public and reactions:
             try:
-                await add_reactions(await interaction.original_response(), reactions)
+                problem = await add_reactions(await interaction.original_response(), reactions)
             except discord.HTTPException:
-                pass
+                problem = None
+            if problem:
+                await interaction.followup.send(f"⚠️ Quote saved, but no reactions: {problem}", ephemeral=True)
 
     # ------------------------------------------------------------ context menu
     async def save_from_menu(self, interaction: discord.Interaction, message: discord.Message):
@@ -275,8 +279,8 @@ class Quotes(commands.Cog):
             if problems:
                 notes.append("skipped: " + "; ".join(problems))
         if clear_reactions:
-            await db.set(gid, "quotes_reactions", None)
-            notes.append("reactions cleared")
+            await db.set_json(gid, "quotes_reactions", [])
+            notes.append("reactions turned off")
         if public_replies is not None:
             await db.set(gid, "quotes_public", public_replies)
         role = await db.get_int(gid, "quotes_save_role")
@@ -285,7 +289,7 @@ class Quotes(commands.Cog):
         e = discord.Embed(title="💬 Quote settings", color=GOLD)
         e.add_field(name="Who can save", value=f"<@&{role}> + staff" if role else "everyone")
         e.add_field(name="Quotes channel", value=f"<#{log_ch}>" if log_ch else "none (shown where saved)")
-        e.add_field(name="Reactions", value=" ".join(await db.get_json(gid, "quotes_reactions", [])) or "none")
+        e.add_field(name="Reactions", value=" ".join(await get_reactions(db, gid, "quotes")) or "none")
         e.add_field(name="Confirmations", value="public" if public else "only to the saver")
         await interaction.response.send_message(
             content=("✅ " + "; ".join(notes)) if notes else None, embed=e, ephemeral=True

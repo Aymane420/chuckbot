@@ -26,6 +26,7 @@ from utils import (
     Paginator,
     add_reactions,
     confirm,
+    get_reactions,
     paginate_lines,
     parse_emojis,
     parse_hhmm,
@@ -183,7 +184,7 @@ class Rotation(commands.Cog):
             "last_period": await db.get(gid, f"{kind}_last_period"),
             "playlist": await db.get(gid, f"{kind}_playlist"),
             "autosync": await db.get_bool(gid, f"{kind}_autosync", True),
-            "reactions": await db.get_json(gid, f"{kind}_reactions", []),
+            "reactions": await get_reactions(db, gid, kind),
         }
 
     async def counts(self, gid: int, kind: str) -> tuple[int, int]:
@@ -309,7 +310,7 @@ class Rotation(commands.Cog):
                 "UPDATE pool_items SET used=1, times_posted=times_posted+1 WHERE id=?", (item["id"],)
             )
             await self.bot.db.set(guild.id, f"{kind}_last_item", item["id"])
-        await add_reactions(sent, cfg["reactions"])
+        item["react_problem"] = await add_reactions(sent, cfg["reactions"])
         return item
 
     async def sync_playlist(self, guild_id: int, playlist: str, user_id: int = 0) -> tuple[int, int]:
@@ -357,6 +358,8 @@ class Rotation(commands.Cog):
         item = await self.post_item(guild, kind)
         if item is None:
             return "the pool is empty, add some first" + note
+        if item.get("react_problem"):
+            note += f" ⚠️ reactions failed: {item['react_problem']}"
         return f"posted #{item['num']} {item['title']}" + note
 
     # ------------------------------------------------------------ slash commands
@@ -447,8 +450,8 @@ class Rotation(commands.Cog):
                 if problems:
                     notes.append("skipped: " + "; ".join(problems))
             if clear_reactions:
-                await db.set(gid, f"{kind}_reactions", None)
-                notes.append("reactions cleared")
+                await db.set_json(gid, f"{kind}_reactions", [])
+                notes.append("reactions turned off")
             if enabled is not None:
                 await db.set(gid, f"{kind}_enabled", enabled)
                 notes.append("enabled" if enabled else "disabled")

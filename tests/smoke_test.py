@@ -214,7 +214,7 @@ class FakeChannel:
 
 
 class FakeGuild:
-    id, name = 42, "TestGuild"
+    id, name, filesize_limit = 42, "TestGuild", 8 * 1024 * 1024
 
     def __init__(self, ch):
         self.ch = ch
@@ -332,6 +332,52 @@ async def test_new_features():
     inter = FakeInteraction(guild)
     await quotes._publish(inter, row)
     check("no quotes channel: shown publicly + reacted", inter.response.args[1]["ephemeral"] is False and len(inter.original.reactions) == 3 and not ch.sent)
+
+    # ---- built-in default reactions (work with no setup) and turning them off
+    check("default quote reactions", await utils.get_reactions(db, 777, "quotes") == utils.DEFAULT_REACTIONS["quotes"] and len(utils.DEFAULT_REACTIONS["quotes"]) == 3)
+    check("default song reactions", await utils.get_reactions(db, 777, "song") == utils.DEFAULT_REACTIONS["song"] and len(utils.DEFAULT_REACTIONS["song"]) == 2)
+    check("no default movie reactions", await utils.get_reactions(db, 777, "movie") == [])
+    await db.set_json(777, "quotes_reactions", [])
+    check("reactions can be turned off", await utils.get_reactions(db, 777, "quotes") == [])
+    await db.set_json(777, "quotes_reactions", ["⭐"])
+    check("custom reactions override defaults", await utils.get_reactions(db, 777, "quotes") == ["⭐"])
+
+    # ---- reaction failures are reported, not swallowed
+    class DenyMsg(FakeMsg):
+        async def add_reaction(self, emoji):
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+
+    class MissingMsg(FakeMsg):
+        async def add_reaction(self, emoji):
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Emoji")
+
+    p1 = await utils.add_reactions(DenyMsg(), ["⭐"])
+    p2 = await utils.add_reactions(MissingMsg(), ["<:x:1>"])
+    check("missing permission is reported", bool(p1) and "Add Reactions" in p1, str(p1))
+    check("unknown emoji is reported", bool(p2) and "doesn't exist" in p2, str(p2))
+    check("success returns None", await utils.add_reactions(FakeMsg(), ["⭐"]) is None)
+
+    # ---- starboard: GIF link goes in its own message so Discord unfurls it
+    from datetime import timezone
+
+    sb = bot.get_cog("Starboard")
+    msg = SimpleNamespace(
+        content="lol https://tenor.com/view/x",
+        embeds=[SimpleNamespace(url="https://tenor.com/view/x", type="gifv")],
+        attachments=[],
+        author=SimpleNamespace(display_name="Bob", display_avatar=SimpleNamespace(url="http://a/b.png")),
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        jump_url="http://jump",
+    )
+    ch.sent.clear()
+    first = await sb._forward(guild, ch, SimpleNamespace(mention="<#5>"), msg, "⭐", 1)
+    check("starboard: two messages for a GIF post", len(ch.sent) == 2 and first is ch.sent[0], str(len(ch.sent)))
+    check("starboard: first message is the embed card, no link in it", "embeds" in ch.sent[0].kw and "tenor" not in ch.sent[0].kw["content"])
+    check("starboard: second message is just the link (so it unfurls)", ch.sent[1].kw["content"] == "https://tenor.com/view/x" and "embeds" not in ch.sent[1].kw)
+    plain = SimpleNamespace(**{**msg.__dict__, "content": "just text", "embeds": []})
+    ch.sent.clear()
+    await sb._forward(guild, ch, SimpleNamespace(mention="<#5>"), plain, "⭐", 1)
+    check("starboard: plain text stays one message", len(ch.sent) == 1)
 
     await bot.session.close()
     await bot.db.close()

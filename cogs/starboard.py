@@ -298,18 +298,27 @@ class Starboard(commands.Cog):
         header = self._header(emoji, count, source)
 
         async def send(with_files: bool):
-            extra = urls + (leftovers if with_files else [a.url for a in message.attachments])
-            content = truncate(header + ("\n" + "\n".join(extra) if extra else ""), 2000)
             kwargs = {}
             if with_files and files:
                 kwargs["files"] = files
             embed = self._embed(message, urls, embed_image if with_files else None)
-            return await board.send(
-                content=content,
+            first = await board.send(
+                content=header,
                 embeds=[embed, *rich],
                 allowed_mentions=discord.AllowedMentions.none(),
                 **kwargs,
             )
+            # Discord does NOT unfurl links in a message that already carries an embed, so GIF/video/
+            # YouTube links go in their own follow-up message, where Discord turns them into players.
+            links = urls + (leftovers if with_files else [a.url for a in message.attachments])
+            if links:
+                try:
+                    await board.send(
+                        content=truncate("\n".join(links), 2000), allowed_mentions=discord.AllowedMentions.none()
+                    )
+                except discord.HTTPException:
+                    log.warning("Could not post starboard links in guild %s", guild.id)
+            return first
 
         try:
             return await send(True)
